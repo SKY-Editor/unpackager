@@ -137,6 +137,84 @@
         background-color: rgba(255, 145, 0, 0.2);
         border-radius: 8px;
       }
+
+      /* SKY password dialog */
+      .sky-dialog-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        box-sizing: border-box;
+        background: rgba(0, 0, 0, 0.55);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 9999;
+        padding: 16px;
+      }
+      .sky-dialog {
+        background: #fff;
+        color: #111;
+        border-radius: 10px;
+        padding: 22px 24px;
+        width: min(100%, 360px);
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4);
+        box-sizing: border-box;
+      }
+      .sky-dialog h3, .sky-dialog p {
+        margin: 0 0 10px 0;
+      }
+      .sky-dialog input[type=password] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 9px 10px;
+        font-size: 15px;
+        border: 1px solid rgba(0, 0, 0, 0.3);
+        border-radius: 6px;
+      }
+      .sky-dialog-actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+        margin-top: 14px;
+      }
+      .sky-dialog-actions button {
+        padding: 8px 16px;
+        font-size: 14px;
+        border: 0;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .sky-dialog-actions .ok {
+        background: #4caf50;
+        color: #fff;
+      }
+      .sky-dialog-actions .cancel {
+        background: rgba(0, 0, 0, 0.1);
+        color: inherit;
+      }
+      .sky-dialog-error {
+        color: #d32f2f;
+        font-size: 13px;
+        min-height: 16px;
+        margin-top: 6px !important;
+      }
+      @media (prefers-color-scheme: dark) {
+        .sky-dialog {
+          background: #1e1e1e;
+          color: #eee;
+        }
+        .sky-dialog input[type=password] {
+          background: #111;
+          color: #eee;
+          border-color: rgba(255, 255, 255, 0.3);
+        }
+        .sky-dialog-actions .cancel {
+          background: rgba(255, 255, 255, 0.15);
+          color: #eee;
+        }
+      }
     </style>
   </head>
 
@@ -199,17 +277,112 @@
         const fileInput = document.querySelector('.file-input');
         const downloadSection = document.querySelector('.download-section');
 
-        const processFile = async (file) => {
-          const unpackaged = await unpackage(file);
-          const type = unpackaged.type;
-          const data = unpackaged.data;
-          const name = `${file.name}.${type}`;
+        /**
+         * Ask the user for a password with a small modal dialog.
+         * Resolves with the entered password, or null when cancelled.
+         */
+        const askPassword = (wrongPassword, fileName) => new Promise((resolve) => {
+          const overlay = document.createElement('div');
+          overlay.className = 'sky-dialog-overlay';
 
-          const blob = new Blob([data], {
-            type: `application/x.scratch.${type}`
+          const dialog = document.createElement('div');
+          dialog.className = 'sky-dialog';
+
+          const title = document.createElement('h3');
+          title.textContent = 'Encrypted project';
+          dialog.appendChild(title);
+
+          const intro = document.createElement('p');
+          intro.textContent = fileName
+            ? `"${fileName}" is encrypted. Enter the password to unpackage it.`
+            : 'This project is encrypted. Enter the password to unpackage it.';
+          dialog.appendChild(intro);
+
+          const input = document.createElement('input');
+          input.type = 'password';
+          input.autocomplete = 'off';
+          input.placeholder = 'Password';
+          dialog.appendChild(input);
+
+          const error = document.createElement('p');
+          error.className = 'sky-dialog-error';
+          error.textContent = wrongPassword ? 'Wrong password. Please try again.' : '';
+          dialog.appendChild(error);
+
+          const actions = document.createElement('div');
+          actions.className = 'sky-dialog-actions';
+
+          const ok = document.createElement('button');
+          ok.className = 'ok';
+          ok.textContent = 'Unlock';
+          const cancel = document.createElement('button');
+          cancel.className = 'cancel';
+          cancel.textContent = 'Cancel';
+
+          const finish = (value) => {
+            if (overlay.parentNode) {
+              overlay.parentNode.removeChild(overlay);
+            }
+            resolve(value);
+          };
+          const submit = () => {
+            const value = input.value;
+            if (!value) {
+              input.focus();
+              return;
+            }
+            finish(value);
+          };
+
+          ok.addEventListener('click', submit);
+          cancel.addEventListener('click', () => finish(null));
+          input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              submit();
+            }
           });
-          blob.name = name;
-          return blob;
+
+          actions.appendChild(ok);
+          actions.appendChild(cancel);
+          dialog.appendChild(actions);
+          overlay.appendChild(dialog);
+          document.body.appendChild(overlay);
+          input.focus();
+        });
+
+        const processFile = async (file) => {
+          const attempt = async (password) => {
+            try {
+              const unpackaged = await unpackage(file, password ? {password} : {});
+              const type = unpackaged.type;
+              const data = unpackaged.data;
+              const name = `${file.name}.${type}`;
+
+              const blob = new Blob([data], {
+                type: `application/x.scratch.${type}`
+              });
+              blob.name = name;
+              return blob;
+            } catch (e) {
+              if (e && e.skyPasswordRequired) {
+                const pw = await askPassword(false, file.name);
+                if (!pw) {
+                  throw e;
+                }
+                return attempt(pw);
+              }
+              if (e && e.skyWrongPassword) {
+                const pw = await askPassword(true, file.name);
+                if (!pw) {
+                  throw e;
+                }
+                return attempt(pw);
+              }
+              throw e;
+            }
+          };
+          return attempt(null);
         };
 
         const processInput = async () => {

@@ -264,7 +264,127 @@ var unpackage = (function(JSZip) {
     return null;
   };
 
-  const unpackageBinaryBlob = async (data) => {
+  // SKY password encryption ("password encryption" feature).
+  // This must stay in sync with packager/src/packager/sky-crypto.js:
+  //   magic "SKYENC1" + version (u8) + saltLen (u32le) + iterations (u32le)
+  //   + nonceLen (u32le) + cipherLen (u32le) + salt + nonce + AES-GCM ciphertext
+  // key = PBKDF2-SHA-256(password, salt, iterations) -> AES-256-GCM
+  // The password / derived key are never stored in the container.
+  const SKY_MAGIC_STR = 'SKYENC1';
+  const SKY_VERSION = 1;
+  const SKY_ITERATIONS = 210000;
+  const SKY_TEXT_ENCODER = new TextEncoder();
+
+  const skyIsEncrypted = (data) => {
+    const view = new Uint8Array(data);
+    if (view.length < 24) {
+      return false;
+    }
+    for (let i = 0; i < SKY_MAGIC_STR.length; i++) {
+      if (view[i] !== SKY_MAGIC_STR.charCodeAt(i)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const skyDeriveKey = async (password, salt, iterations) => {
+    const importKey = async () => {
+      if (globalThis.crypto && globalThis.crypto.subtle) {
+        return globalThis.crypto.subtle.importKey(
+          'raw',
+          SKY_TEXT_ENCODER.encode(password),
+          'PBKDF2',
+          false,
+          ['deriveKey']
+        );
+      }
+      throw new Error('Web Crypto is not available.');
+    };
+    const passwordKey = await importKey();
+    return globalThis.crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt,
+        iterations,
+        hash: 'SHA-256'
+      },
+      passwordKey,
+      {
+        name: 'AES-GCM',
+        length: 256
+      },
+      false,
+      ['decrypt']
+    );
+  };
+
+  const decryptProject = async (containerData, password) => {
+    const u = new Uint8Array(containerData);
+    const view = new DataView(u.buffer, u.byteOffset, u.byteLength);
+    const version = view.getUint8(7);
+    if (version !== SKY_VERSION) {
+      throw new Error(`Unsupported SKY container version: ${version}`);
+    }
+    const saltLen = view.getUint32(8, true);
+    const iterations = view.getUint32(12, true);
+    const nonceLen = view.getUint32(16, true);
+    const cipherLen = view.getUint32(20, true);
+    let offset = 24;
+    if (offset + saltLen + nonceLen + cipherLen > u.length) {
+      throw new Error('Corrupted SKY container: length mismatch.');
+    }
+    const salt = u.subarray(offset, offset + saltLen);
+    offset += saltLen;
+    const nonce = u.subarray(offset, offset + nonceLen);
+    offset += nonceLen;
+    const ciphertext = u.subarray(offset, offset + cipherLen);
+
+    const key = await skyDeriveKey(password, salt, iterations);
+    const plain = await globalThis.crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: nonce,
+        tagLength: 128
+      },
+      key,
+      ciphertext
+    );
+    return new Uint8Array(plain);
+  };
+
+  /**
+   * If the given bytes are a SKYENC1 encrypted container, request a password
+   * (via options.password or the options.getPassword provider) and decrypt it
+   * in memory before anything else happens. The password is never written out.
+   * @param {Uint8Array} data
+   * @param {object} options
+   * @returns {Promise<Uint8Array>}
+   */
+  const maybeDecrypt = async (data, options) => {
+    if (!skyIsEncrypted(data)) {
+      return data;
+    }
+    let password = options && options.password;
+    if (!password && options && typeof options.getPassword === 'function') {
+      password = await options.getPassword();
+    }
+    if (!password) {
+      const err = new Error('This project is encrypted and requires a password to be unpackaged.');
+      err.skyPasswordRequired = true;
+      throw err;
+    }
+    try {
+      return await decryptProject(data, password);
+    } catch (e) {
+      const err = new Error('Incorrect password or corrupted data. The project could not be decrypted.');
+      err.skyWrongPassword = true;
+      throw err;
+    }
+  };
+
+  const unpackageBinaryBlob = async (data, options) => {
+    data = await maybeDecrypt(data, options);
     const projectZip = await unzipOrNull(data);
 
     if (projectZip) {
@@ -295,7 +415,7 @@ var unpackage = (function(JSZip) {
     });
   };
 
-  const unpackage = async (data) => {
+  const unpackage = async (data, options = {}) => {
     const packagedZip = await unzipOrNull(data);
 
     if (packagedZip) {
@@ -345,7 +465,7 @@ var unpackage = (function(JSZip) {
       );
       if (projectBinary) {
         const projectData = await projectBinary.async('arraybuffer');
-        return unpackageBinaryBlob(projectData);
+        return unpackageBinaryBlob(projectData, options);
       }
 
       throw new Error('Input was a zip but we could not find a project.')
@@ -360,7 +480,7 @@ var unpackage = (function(JSZip) {
     if (base85Matches.length) {
       const base85 = base85Matches.map(i => i[1]).join('');
       const length = base85Matches.map(i => +i[2]).reduce((a, b) => a + b, 0);
-      return unpackageBinaryBlob(decodeBase85WithoutLengthHeader(base85, length));
+      return unpackageBinaryBlob(decodeBase85WithoutLengthHeader(base85, length), options);
     }
 
     // HTML files generated by some versions of the TurboWarp Packager use base85 in several inline script tags
@@ -368,7 +488,7 @@ var unpackage = (function(JSZip) {
     base85Matches = matchAll(text, /<script type="p4-project">([^<]+)<\/script>/g);
     if (base85Matches.length) {
       const base85 = base85Matches.map(i => i[1]).join('');
-      return unpackageBinaryBlob(decodeBase85WithLengthHeader(base85));
+      return unpackageBinaryBlob(decodeBase85WithLengthHeader(base85), options);
     }
 
     // HTML files generated by some versions of the TurboWarp Packager use base85 in one big script tag
@@ -380,7 +500,7 @@ var unpackage = (function(JSZip) {
     );
     if (base85Match) {
       const base85 = base85Match[1];
-      return unpackageBinaryBlob(decodeBase85WithLengthHeader(base85));
+      return unpackageBinaryBlob(decodeBase85WithLengthHeader(base85), options);
     }
 
     const dataURIMatch = (
@@ -396,7 +516,7 @@ var unpackage = (function(JSZip) {
     );
     if (dataURIMatch) {
       const dataURI = dataURIMatch[1];
-      return unpackageBinaryBlob(decodeDataURI(dataURI));
+      return unpackageBinaryBlob(decodeDataURI(dataURI), options);
     }
 
     // HTML files generated by some versions of HTMLifier store the project as fields in initOptions
