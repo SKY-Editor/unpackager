@@ -353,15 +353,158 @@ var unpackage = (function(JSZip) {
     return new Uint8Array(plain);
   };
 
+  // SKY permanent encryption ("permanent encryption" feature, SKYHARD1).
+  // No password: the container is a self-unpacking obfuscation format and the
+  // unpackager restores the original compressed project zip purely in memory.
+  // This must stay in sync with packager/src/packager/sky-crypto.js:
+  //   magic "SKYHARD1" + version (u8) + seed (u32le XOR mask)
+  //   + originalLength (u32le) + transformed payload
+  // The transform is a multi-round pipeline (block shuffle + noise padding,
+  // then a custom substitution table); every parameter is derived from a
+  // single 32-bit seed that is itself derived from the plain payload. No plain
+  // algorithm parameter table is stored in the container.
+  const SKY_HARD_MAGIC_STR = 'SKYHARD1';
+  const SKY_HARD_VERSION = 1;
+  const SKY_HARD_SEED_MASK = 0xa5c3f19e;
+
+  const skyHardIsHard = (data) => {
+    const u = new Uint8Array(data);
+    if (u.length < 17) {
+      return false;
+    }
+    for (let i = 0; i < SKY_HARD_MAGIC_STR.length; i++) {
+      if (u[i] !== SKY_HARD_MAGIC_STR.charCodeAt(i)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const skyHardPRNG = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  const skyHardRoundSeed = (seed, round) => {
+    let s = (seed ^ 0x9e3779b9) >>> 0;
+    s = Math.imul(s ^ (s >>> 16), 0x21f0aaad) >>> 0;
+    s = Math.imul(s ^ (s >>> 15), 0x735a2d97) >>> 0;
+    s = (s ^ Math.imul(round + 1, 0x1b873593)) >>> 0;
+    s = (s ^ (s >>> 13)) >>> 0;
+    return s >>> 0;
+  };
+
+  const skyHardMakeSBox = (seed) => {
+    const sbox = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      sbox[i] = i;
+    }
+    const prng = skyHardPRNG(seed ^ 0x6d2b79f5);
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(prng() * (i + 1));
+      const t = sbox[i];
+      sbox[i] = sbox[j];
+      sbox[j] = t;
+    }
+    const inv = new Uint8Array(256);
+    for (let k = 0; k < 256; k++) {
+      inv[sbox[k]] = k;
+    }
+    return inv;
+  };
+
+  const skyHardUntransform = (reordered, rseed) => {
+    const prng = skyHardPRNG(rseed);
+    const blockSize = 64 + Math.floor(prng() * 192);
+    const padLen = Math.floor(prng() * (blockSize * 2));
+    Math.floor(prng() * 251) + 5; // consume passNoise draw to align PRNG state
+
+    const total = reordered.length;
+    const numBlocks = Math.ceil(total / blockSize);
+    const perm = [];
+    for (let i = 0; i < numBlocks; i++) {
+      perm.push(i);
+    }
+    for (let n = numBlocks - 1; n > 0; n--) {
+      const j = Math.floor(prng() * (n + 1));
+      const t = perm[n];
+      perm[n] = perm[j];
+      perm[j] = t;
+    }
+
+    const blocks = new Array(numBlocks);
+    let offset = 0;
+    for (const idx of perm) {
+      const start = idx * blockSize;
+      const len = Math.min(blockSize, total - start);
+      blocks[idx] = reordered.subarray(offset, offset + len);
+      offset += len;
+    }
+    const restored = new Uint8Array(total);
+    let o = 0;
+    for (const b of blocks) {
+      restored.set(b, o);
+      o += b.length;
+    }
+    return restored.subarray(0, total - padLen);
+  };
+
+  const skyHardUnpack = (containerData) => {
+    const u = new Uint8Array(containerData);
+    const view = new DataView(u.buffer, u.byteOffset, u.byteLength);
+    const version = view.getUint8(8);
+    if (version !== SKY_HARD_VERSION) {
+      throw new Error(`Unsupported SKY hard container version: ${version}`);
+    }
+    const seed = (view.getUint32(9, true) ^ SKY_HARD_SEED_MASK) >>> 0;
+    const originalLength = view.getUint32(13, true);
+    const payload = u.subarray(17);
+    if (payload.length < originalLength) {
+      throw new Error('Corrupted SKYHARD1 container: payload too short.');
+    }
+
+    const inv = skyHardMakeSBox(seed);
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = inv[payload[i]];
+    }
+
+    const rounds = 4 + (seed % 3);
+    let data = payload;
+    for (let r = rounds; r >= 1; r--) {
+      data = skyHardUntransform(data, skyHardRoundSeed(seed, r));
+    }
+    if (data.length !== originalLength) {
+      throw new Error('Corrupted SKYHARD1 container: length mismatch after un-pack.');
+    }
+    return data;
+  };
+
   /**
    * If the given bytes are a SKYENC1 encrypted container, request a password
    * (via options.password or the options.getPassword provider) and decrypt it
    * in memory before anything else happens. The password is never written out.
+   * If the bytes are a SKYHARD1 permanent-encryption container, un-pack it in
+   * memory without any password.
    * @param {Uint8Array} data
    * @param {object} options
    * @returns {Promise<Uint8Array>}
    */
   const maybeDecrypt = async (data, options) => {
+    if (skyHardIsHard(data)) {
+      // SKYHARD1 permanent encryption: no password involved.
+      try {
+        return skyHardUnpack(data);
+      } catch (e) {
+        const err = new Error(`Permanent-encrypted project could not be un-packed: ${e.message}`);
+        err.skyHardCorrupt = true;
+        throw err;
+      }
+    }
     if (!skyIsEncrypted(data)) {
       return data;
     }
@@ -469,6 +612,16 @@ var unpackage = (function(JSZip) {
       }
 
       throw new Error('Input was a zip but we could not find a project.')
+    }
+
+    // SKY-specific containers: a raw SKYENC1 (password encryption) or
+    // SKYHARD1 (permanent encryption) container can be dropped in directly.
+    // Route it through the un-pack branch which restores the original
+    // compressed project (with a password prompt for SKYENC1, no password for
+    // SKYHARD1). Neither is a valid zip and neither matches any upstream
+    // base85 / data-URI pattern, so this must happen before text parsing.
+    if (skyHardIsHard(data) || skyIsEncrypted(data)) {
+      return unpackageBinaryBlob(data, options);
     }
 
     const text = await readAsText(data);
